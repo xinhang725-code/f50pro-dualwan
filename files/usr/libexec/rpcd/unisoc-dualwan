@@ -1,0 +1,22 @@
+#!/bin/sh
+case "$1:$2" in
+	list:)
+		echo '{"status":{},"apply":{"mode":"String","policy":"String","weight_wan":0,"auto_weight":true,"wifi_saver":true,"portal_detect":true,"auto_failover":true,"sticky_sensitive":true,"ipv6_keep_cellular":true},"speedtest_start":{"kind":"String"},"speedtest_status":{}}'
+		;;
+	call:status)
+		/usr/bin/python3 /usr/libexec/unisoc-modem/dualwan status
+		;;
+	call:apply)
+		/usr/bin/python3 /usr/libexec/unisoc-modem/dualwan apply
+		;;
+	call:speedtest_start)
+		/usr/bin/python3 /usr/libexec/unisoc-modem/dualwan speedtest_start
+		;;
+	call:speedtest_status)
+		/usr/bin/python3 /usr/libexec/unisoc-modem/dualwan speedtest_status
+		;;
+	*)
+		echo '{"ok":false,"error":"dualwan_invalid"}'
+		;;
+esac
+exit 0

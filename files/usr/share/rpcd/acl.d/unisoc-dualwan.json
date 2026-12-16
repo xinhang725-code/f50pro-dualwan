@@ -1,0 +1,21 @@
+{
+  "unisoc-dualwan": {
+    "description": "Dual-WAN aggregation (cellular + Wi-Fi relay) status, policy, and speedtest",
+    "read": {
+      "ubus": {
+        "unisoc-dualwan": ["status", "speedtest_status"]
+      },
+      "uci": {
+        "dualwan": ["*"]
+      }
+    },
+    "write": {
+      "ubus": {
+        "unisoc-dualwan": ["apply", "speedtest_start"]
+      },
+      "uci": {
+        "dualwan": ["*"]
+      }
+    }
+  }
+}

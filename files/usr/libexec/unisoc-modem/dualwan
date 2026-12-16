@@ -1,0 +1,1429 @@
+#!/usr/bin/python3
+"""F50Pro Native Dual-WAN Aggregation Engine (nftables + policy routing + OpenBox cooperative output).
+
+Coexists cleanly with OpenBox / sing-box without touching openbox-panel or config.json:
+- Uses high fwmark/ct mark bits 0x30000000 (0x10000000 = wan/5G, 0x20000000 = wwan/Wi-Fi).
+- Never marks 0x00002023 (OpenBox TUN) or DNAT'd TCP (:34979).
+- Direct LAN traffic is marked after OpenBox classification (prerouting dstnat+10) with bit 0x02000000
+  also preserved so subsequent packets fast-return in sing-box prematch without clobbering high bits.
+- sing-box outbound sockets (SO_MARK 0x02000024) are balanced in route hook output (mangle+10),
+  keeping 0x02000024 intact while routing via pref 8990/8991 before OpenBox's pref 8997.
+"""
+
+import concurrent.futures
+import fcntl
+import http.client
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+RUN_DIR = Path("/run/unisoc-dualwan")
+STATE_FILE = RUN_DIR / "state.json"
+SPEED_JOB_FILE = RUN_DIR / "speedtest.json"
+SPEED_LOCK_FILE = RUN_DIR / "speedtest.lock"
+APPLY_LOCK_FILE = RUN_DIR / "apply.lock"
+PID_FILE = RUN_DIR / "daemon.pid"
+
+TABLE_NAME = "dualwan"
+TABLE_WAN = 110
+TABLE_WWAN = 111
+
+PREF_PORTAL = 8987
+PREF_WWAN_SUBNET = 8988
+PREF_WAN_MARK = 8990
+PREF_WWAN_MARK = 8991
+
+MARK_MASK = 0x30000000
+MARK_WAN_BIT = 0x10000000
+MARK_WWAN_BIT = 0x20000000
+MARK_OPENBOX_PASS = 0x02000000
+MARK_SINGBOX_OUT = 0x02000024
+MARK_PROBE_WAN = MARK_WAN_BIT | MARK_OPENBOX_PASS      # 0x12000000
+MARK_PROBE_WWAN = MARK_WWAN_BIT | MARK_OPENBOX_PASS    # 0x22000000
+
+SO_MARK = 36  # Linux arm64/x86_64 SO_MARK
+
+VALID_MODES = ("all", "direct_only", "proxy_only", "wan_first", "wwan_first", "off")
+VALID_POLICIES = ("stable", "balanced", "turbo")
+VALID_PRIMARIES = ("wan", "wwan")
+
+DEFAULT_CFG = {
+    "mode": "off",
+    "policy": "balanced",
+    "weight_wan": 65,
+    "auto_weight": False,
+    "wifi_saver": False,
+    "portal_detect": True,
+    "auto_failover": True,
+    "sticky_sensitive": True,
+    "ipv6_keep_cellular": True,
+    "primary_iface": "wan",
+    "wan_iface": "wan",
+    "wwan_iface": "wwan",
+    "probe_url": "http://connectivitycheck.platform.hicloud.com/generate_204",
+    "probe_fallback_url": "https://www.baidu.com/",
+    "speedtest_url": "https://dldir1v6.qq.com/weixin/Windows/WeChatSetup.exe",
+    "speedtest_fallback_url": "http://mirrors.aliyun.com/ubuntu/ls-lR.gz",
+    "probe_interval": 5,
+    "fail_threshold": 3,
+    "recover_threshold": 2,
+    "wan_baseline_mbps": 0.0,
+    "wwan_baseline_mbps": 0.0,
+    "wwan_baseline_ssid": "",
+    "sensitive_ports_tcp": "22,3389,5222,5228,8443",
+    "sensitive_cidrs": "",
+}
+
+
+def run_cmd(args, input_text=None, timeout=10, check=False):
+    return subprocess.run(
+        args,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def atomic_write_json(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def parse_bool(val, default=False):
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_int(val, default, lo=None, hi=None):
+    try:
+        v = int(float(val))
+    except (TypeError, ValueError):
+        v = default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def parse_float(val, default=0.0):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def load_uci_config() -> dict:
+    cfg = dict(DEFAULT_CFG)
+    res = run_cmd(["uci", "-q", "show", "dualwan.main"])
+    if res.returncode != 0:
+        return cfg
+    for line in res.stdout.splitlines():
+        m = re.match(r"^dualwan\.main\.([a-zA-Z0-9_]+)='(.*)'$", line.strip())
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2)
+        if k in ("auto_weight", "wifi_saver", "portal_detect", "auto_failover", "sticky_sensitive", "ipv6_keep_cellular"):
+            cfg[k] = parse_bool(v, DEFAULT_CFG[k])
+        elif k in ("weight_wan", "probe_interval", "fail_threshold", "recover_threshold"):
+            cfg[k] = parse_int(v, DEFAULT_CFG[k])
+        elif k in ("wan_baseline_mbps", "wwan_baseline_mbps"):
+            cfg[k] = parse_float(v, 0.0)
+        elif k in DEFAULT_CFG:
+            cfg[k] = v
+    if cfg["mode"] not in VALID_MODES:
+        cfg["mode"] = "off"
+    if cfg["policy"] not in VALID_POLICIES:
+        cfg["policy"] = "balanced"
+    if cfg["primary_iface"] not in VALID_PRIMARIES:
+        cfg["primary_iface"] = "wan"
+    cfg["weight_wan"] = parse_int(cfg["weight_wan"], 65, 0, 100)
+    cfg["probe_interval"] = parse_int(cfg["probe_interval"], 5, 3, 60)
+    cfg["fail_threshold"] = parse_int(cfg["fail_threshold"], 3, 1, 10)
+    cfg["recover_threshold"] = parse_int(cfg["recover_threshold"], 2, 1, 10)
+    return cfg
+
+
+def save_uci_config(updates: dict) -> dict:
+    cfg = load_uci_config()
+    for k, v in updates.items():
+        if k not in DEFAULT_CFG:
+            continue
+        if k == "mode" and v not in VALID_MODES:
+            raise ValueError("invalid_mode")
+        if k == "policy" and v not in VALID_POLICIES:
+            raise ValueError("invalid_policy")
+        if k == "primary_iface" and v not in VALID_PRIMARIES:
+            raise ValueError("invalid_primary_iface")
+        if k in ("auto_weight", "wifi_saver", "portal_detect", "auto_failover", "sticky_sensitive", "ipv6_keep_cellular"):
+            cfg[k] = parse_bool(v)
+        elif k == "weight_wan":
+            cfg[k] = parse_int(v, 65, 0, 100)
+        elif k in ("probe_interval", "fail_threshold", "recover_threshold"):
+            cfg[k] = parse_int(v, DEFAULT_CFG[k], 1, 60)
+        elif k in ("wan_baseline_mbps", "wwan_baseline_mbps"):
+            cfg[k] = round(max(0.0, parse_float(v, 0.0)), 2)
+        elif isinstance(v, str):
+            if any(c in v for c in ("\n", "\r", "\0", "'")):
+                raise ValueError(f"invalid_{k}")
+            cfg[k] = v.strip()
+
+    # Ensure /etc/config/dualwan exists
+    conf_path = Path("/etc/config/dualwan")
+    if not conf_path.exists():
+        conf_path.write_text("config dualwan 'main'\n", encoding="utf-8")
+
+    cmds = ["set dualwan.main=dualwan"]
+    for k, v in cfg.items():
+        if isinstance(v, bool):
+            val = "1" if v else "0"
+        else:
+            val = str(v)
+        cmds.append(f"set dualwan.main.{k}='{val}'")
+    cmds.append("commit dualwan")
+    run_cmd(["uci", "-q", "batch"], input_text="\n".join(cmds) + "\n", check=True)
+    return cfg
+
+
+def ubus_iface_status(name: str) -> dict:
+    res = run_cmd(["ubus", "call", f"network.interface.{name}", "status"], timeout=4)
+    if res.returncode != 0:
+        return {}
+    try:
+        return json.loads(res.stdout)
+    except ValueError:
+        return {}
+
+
+def get_iface_info(logical_name: str) -> dict:
+    st = ubus_iface_status(logical_name)
+    up = bool(st.get("up"))
+    dev = st.get("l3_device") or st.get("device") or ""
+    ip4 = ""
+    mask4 = 0
+    subnet4 = ""
+    addrs = st.get("ipv4-address") or []
+    if addrs:
+        ip4 = addrs[0].get("address", "")
+        mask4 = int(addrs[0].get("mask", 0) or 0)
+        if ip4 and mask4:
+            try:
+                net = ipaddress.IPv4Network(f"{ip4}/{mask4}", strict=False)
+                subnet4 = str(net)
+            except ValueError:
+                subnet4 = ""
+    gw = ""
+    for r in st.get("route") or []:
+        if r.get("target") == "0.0.0.0" and int(r.get("mask", -1)) == 0:
+            nh = r.get("nexthop", "")
+            if nh and nh != "0.0.0.0":
+                gw = nh
+                break
+    dns_list = [d for d in (st.get("dns-server") or []) if ":" not in d]
+    info = {
+        "logical": logical_name,
+        "up": up,
+        "dev": dev,
+        "ip": ip4,
+        "mask": mask4,
+        "subnet": subnet4,
+        "gateway": gw,
+        "dns": dns_list,
+        "uptime": int(st.get("uptime", 0) or 0),
+    }
+    if dev and dev.startswith("wlan"):
+        iw = run_cmd(["iw", "dev", dev, "link"], timeout=3)
+        if iw.returncode == 0:
+            m_ssid = re.search(r"SSID:\s*(.+)", iw.stdout)
+            m_sig = re.search(r"signal:\s*(-?\d+)\s*dBm", iw.stdout)
+            m_rx = re.search(r"rx bitrate:\s*([\d.]+)", iw.stdout)
+            info["ssid"] = m_ssid.group(1).strip() if m_ssid else ""
+            info["signal_dbm"] = int(m_sig.group(1)) if m_sig else None
+            info["phy_rx_mbps"] = float(m_rx.group(1)) if m_rx else None
+    return info
+
+
+def read_net_bytes(dev: str):
+    if not dev:
+        return (0, 0)
+    try:
+        rx = int(Path(f"/sys/class/net/{dev}/statistics/rx_bytes").read_text().strip())
+        tx = int(Path(f"/sys/class/net/{dev}/statistics/tx_bytes").read_text().strip())
+        return (rx, tx)
+    except OSError:
+        return (0, 0)
+
+
+def read_system_metrics() -> dict:
+    # Thermal (Celsius)
+    temps = {}
+    for p in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        try:
+            ztype = (p / "type").read_text().strip()
+            tval = int((p / "temp").read_text().strip()) / 1000.0
+            if ztype in ("skin-thmzone", "cluster0-thmzone", "cluster1-thmzone", "nr-thmzone"):
+                temps[ztype] = round(tval, 1)
+        except (OSError, ValueError):
+            pass
+    # Loadavg
+    load1 = 0.0
+    try:
+        load1 = float(Path("/proc/loadavg").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return {"temps_c": temps, "load1": load1}
+
+
+def ip_rule_del_pref(pref: int):
+    for _ in range(16):
+        res = run_cmd(["ip", "-4", "rule", "del", "pref", str(pref)])
+        if res.returncode != 0:
+            break
+
+
+def sync_route_tables(wan_info: dict, wwan_info: dict, portal_ips: list, enabled: bool):
+    """Maintain isolated IPv4 routing tables 110 (wan) & 111 (wwan) and policy ip rules."""
+    # Always keep LAN/TUN connected routes inside custom tables so local delivery works
+    lan_routes = []
+    res = run_cmd(["ip", "-4", "route", "show", "table", "main"])
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("default "):
+                continue
+            if " dev br-lan " in line or " dev openbox-tun " in line:
+                # Strip 'proto kernel' / 'metric' noise to avoid replace errors
+                parts = line.split()
+                if len(parts) >= 3:
+                    lan_routes.append((parts[0], parts[2]))
+
+    def populate_table(table_id: int, info: dict, is_up: bool):
+        run_cmd(["ip", "-4", "route", "flush", "table", str(table_id)])
+        if not enabled or not is_up or not info.get("dev"):
+            return False
+        dev = info["dev"]
+        for cidr, ldev in lan_routes:
+            run_cmd(["ip", "-4", "route", "replace", cidr, "dev", ldev, "table", str(table_id)])
+        if info.get("subnet"):
+            run_cmd(["ip", "-4", "route", "replace", info["subnet"], "dev", dev, "scope", "link", "table", str(table_id)])
+        gw = info.get("gateway", "")
+        if gw:
+            r = run_cmd(["ip", "-4", "route", "replace", "default", "via", gw, "dev", dev, "table", str(table_id)])
+        else:
+            r = run_cmd(["ip", "-4", "route", "replace", "default", "dev", dev, "scope", "link", "table", str(table_id)])
+        return r.returncode == 0
+
+    wan_ok = populate_table(TABLE_WAN, wan_info, wan_info.get("up", False))
+    wwan_ok = populate_table(TABLE_WWAN, wwan_info, wwan_info.get("up", False))
+
+    # Refresh policy rules cleanly
+    for pref in (PREF_PORTAL, PREF_WWAN_SUBNET, PREF_WAN_MARK, PREF_WWAN_MARK):
+        ip_rule_del_pref(pref)
+
+    if not enabled:
+        return (False, False)
+
+    if wwan_ok:
+        # Ensure campus intranet & detected portal IP always exit wlan1 even when wwan is in portal state
+        if wwan_info.get("subnet"):
+            run_cmd(["ip", "-4", "rule", "add", "pref", str(PREF_WWAN_SUBNET), "to", wwan_info["subnet"], "lookup", str(TABLE_WWAN)])
+        for dns_ip in wwan_info.get("dns") or []:
+            try:
+                ipaddress.IPv4Address(dns_ip)
+                run_cmd(["ip", "-4", "rule", "add", "pref", str(PREF_WWAN_SUBNET), "to", f"{dns_ip}/32", "lookup", str(TABLE_WWAN)])
+            except ValueError:
+                pass
+        for pip in portal_ips:
+            try:
+                ipaddress.IPv4Address(pip)
+                run_cmd(["ip", "-4", "rule", "add", "pref", str(PREF_PORTAL), "to", f"{pip}/32", "lookup", str(TABLE_WWAN)])
+            except ValueError:
+                pass
+
+    # Main dualwan fwmark dispatch rules (strictly before OpenBox pref 8997!)
+    if wan_ok:
+        run_cmd(["ip", "-4", "rule", "add", "pref", str(PREF_WAN_MARK), "fwmark", f"{MARK_WAN_BIT:#x}/{MARK_MASK:#x}", "lookup", str(TABLE_WAN)])
+    if wwan_ok:
+        run_cmd(["ip", "-4", "rule", "add", "pref", str(PREF_WWAN_MARK), "fwmark", f"{MARK_WWAN_BIT:#x}/{MARK_MASK:#x}", "lookup", str(TABLE_WWAN)])
+    return (wan_ok, wwan_ok)
+
+
+def remove_nft_table():
+    run_cmd(["nft", "delete", "table", "inet", TABLE_NAME])
+
+
+def parse_ports(port_str: str) -> list:
+    out = []
+    for tok in (port_str or "").split(","):
+        tok = tok.strip()
+        if tok.isdigit() and 1 <= int(tok) <= 65535:
+            out.append(int(tok))
+    return sorted(set(out))
+
+
+def parse_cidrs(cidr_str: str) -> list:
+    out = []
+    for tok in re.split(r"[\s,;]+", (cidr_str or "").strip()):
+        if not tok:
+            continue
+        try:
+            out.append(str(ipaddress.IPv4Network(tok, strict=False)))
+        except ValueError:
+            pass
+    return sorted(set(out))
+
+
+def bresenham_wan_slots(weight_wan: int, total: int = 20) -> list:
+    """Evenly interleave WAN slots across [0..total-1] so even small 4-8 stream bursts hit exact ratio."""
+    k = max(1, min(total - 1, int(round(weight_wan * total / 100.0))))
+    slots = []
+    acc = 0
+    for i in range(total):
+        acc += k
+        if acc >= total:
+            acc -= total
+            slots.append(i)
+    return slots
+
+
+def build_dispatch_lines(indent: str, weight_wan: int, policy: str, sticky_sensitive: bool,
+                         mark_wan: int, mark_wwan: int, is_output: bool,
+                         sens_tcp: list, sens_cidrs: list) -> list:
+    """Generate nftables rules to assign WAN or WWAN mark to a new connection."""
+    lines = []
+    if weight_wan >= 100:
+        if is_output:
+            lines.append(f"{indent}ct mark set ct mark | {mark_wan:#x} meta mark set meta mark | {mark_wan:#x} counter return")
+        else:
+            lines.append(f"{indent}ct mark set ct mark & 0xcfffffff | {mark_wan:#x} meta mark set meta mark & 0xcfffffff | {mark_wan:#x} counter return")
+        return lines
+    if weight_wan <= 0:
+        if is_output:
+            lines.append(f"{indent}ct mark set ct mark | {mark_wwan:#x} meta mark set meta mark | {mark_wwan:#x} counter return")
+        else:
+            lines.append(f"{indent}ct mark set ct mark & 0xcfffffff | {mark_wwan:#x} meta mark set meta mark & 0xcfffffff | {mark_wwan:#x} counter return")
+        return lines
+
+    # Helper to emit set-wan / set-wwan actions (valid nftables precedence: & binds tighter than |)
+    if is_output:
+        act_wan = f"ct mark set ct mark | {mark_wan:#x} meta mark set meta mark | {mark_wan:#x} counter return"
+        act_wwan = f"ct mark set ct mark | {mark_wwan:#x} meta mark set meta mark | {mark_wwan:#x} counter return"
+        hash_key = "ip daddr"
+    else:
+        act_wan = f"ct mark set ct mark & 0xcfffffff | {mark_wan:#x} meta mark set meta mark & 0xcfffffff | {mark_wan:#x} counter return"
+        act_wwan = f"ct mark set ct mark & 0xcfffffff | {mark_wwan:#x} meta mark set meta mark & 0xcfffffff | {mark_wwan:#x} counter return"
+        hash_key = "ip saddr . ip daddr"
+
+    if policy == "stable":
+        lines.append(f"{indent}jhash {hash_key} mod 100 < {weight_wan} {act_wan}")
+        lines.append(f"{indent}{act_wwan}")
+        return lines
+
+    if policy == "balanced" and sticky_sensitive and not is_output:
+        # Sensitive targets/ports get deterministic per-(src,dst) sticky exit
+        if sens_cidrs:
+            cidr_set = ", ".join(sens_cidrs)
+            lines.append(f"{indent}ip daddr {{ {cidr_set} }} jhash {hash_key} mod 100 < {weight_wan} {act_wan}")
+            lines.append(f"{indent}ip daddr {{ {cidr_set} }} {act_wwan}")
+        if sens_tcp:
+            pset = ", ".join(str(p) for p in sens_tcp)
+            lines.append(f"{indent}tcp dport {{ {pset} }} jhash {hash_key} mod 100 < {weight_wan} {act_wan}")
+            lines.append(f"{indent}tcp dport {{ {pset} }} {act_wwan}")
+        # Non-HTTP/HTTPS UDP (games, VoIP, WireGuard) gets sticky exit
+        lines.append(f"{indent}udp dport != {{ 53, 80, 443 }} jhash {hash_key} mod 100 < {weight_wan} {act_wan}")
+        lines.append(f"{indent}udp dport != {{ 53, 80, 443 }} {act_wwan}")
+
+    # Default (balanced general TCP/HTTP/HTTPS & turbo all flows): Bresenham interleaved weighted round-robin
+    wan_slots = ", ".join(str(s) for s in bresenham_wan_slots(weight_wan, 20))
+    lines.append(f"{indent}numgen inc mod 20 {{ {wan_slots} }} {act_wan}")
+    lines.append(f"{indent}{act_wwan}")
+    return lines
+
+
+def render_nft_ruleset(cfg: dict, wan_info: dict, wwan_info: dict,
+                       eff_direct_w5g, eff_proxy_w5g,
+                       dns_steer_wwan: bool, reject_lan_ipv6: bool,
+                       portal_ips: list) -> str:
+    sens_tcp = parse_ports(cfg.get("sensitive_ports_tcp", ""))
+    sens_cidrs = parse_cidrs(cfg.get("sensitive_cidrs", ""))
+    policy = cfg["policy"]
+    sticky_sens = bool(cfg.get("sticky_sensitive", True))
+
+    wan_dev = wan_info.get("dev") or "sipa_eth8"
+    wwan_dev = wwan_info.get("dev") or "wlan1"
+    wwan_dns_list = [d for d in (wwan_info.get("dns") or []) if d and ":" not in d]
+    wwan_dns_ip = wwan_dns_list[0] if wwan_dns_list else ""
+
+    lines = [
+        f"table inet {TABLE_NAME}",
+        f"delete table inet {TABLE_NAME}",
+        f"table inet {TABLE_NAME} {{",
+    ]
+
+    # 0. Per-ISP DNS steering when Wi-Fi is dominant (wwan_first / wifi_saver idle) or 5G failed over:
+    #    DNAT router external UDP/TCP 53 (e.g. 223.5.5.5) -> wwan's own DHCP DNS (e.g. wwan DHCP DNS)
+    #    so campus networks that block external UDP 53 keep resolving AND CDNs return Telecom/in-ISP IPs!
+    if dns_steer_wwan and wwan_dns_ip:
+        lines += [
+            "    chain dns_steer_nat {",
+            "        type nat hook output priority dstnat - 5; policy accept;",
+            "        meta nfproto ipv4 meta mark & 0x30000000 != 0x10000000 meta l4proto { udp, tcp } th dport 53 "
+            "ip daddr != { 127.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12 } "
+            f"counter dnat ip to {wwan_dns_ip}:53",
+            "    }",
+        ]
+
+    # 1. Pre-OpenBox bypass ONLY for detected captive portal IPs on wlan1
+    if portal_ips:
+        pset = ", ".join(portal_ips)
+        lines += [
+            "    chain portal_pre {",
+            "        type filter hook prerouting priority dstnat - 5; policy accept;",
+            "        iifname { \"br-lan\", \"usb0\" } meta nfproto ipv4 ip daddr { " + pset + " } ct mark set ct mark & 0xcfffffff | 0x22000000 meta mark set meta mark & 0xcfffffff | 0x22000000 counter return",
+            "    }",
+        ]
+
+    # 2. Direct LAN IPv4 load balancing (runs AFTER OpenBox/sing-box prerouting dstnat+3)
+    if eff_direct_w5g is not None:
+        lines += [
+            "    chain direct_prerouting {",
+            "        type filter hook prerouting priority dstnat + 10; policy accept;",
+            "        iifname != { \"br-lan\", \"usb0\" } return",
+            "        meta nfproto != ipv4 return",
+            "        ct direction reply return",
+            "        # Never touch OpenBox proxied TCP (redirected to :34979), proxied UDP (0x2023), or rejected (0x2025)",
+            "        ct status dnat return",
+            "        meta mark 0x00002023 return",
+            "        ct mark 0x00002023 return",
+            "        meta mark 0x00002025 return",
+            "        # Skip LAN / private / Fake-IP / multicast / local DNS 53",
+            "        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } return",
+            "        meta l4proto { tcp, udp } th dport 53 return",
+            "        # Preserve sticky mark on already-classified connections",
+            "        ct mark & 0x30000000 == 0x10000000 meta mark set meta mark & 0xcfffffff | 0x12000000 counter return",
+            "        ct mark & 0x30000000 == 0x20000000 meta mark set meta mark & 0xcfffffff | 0x22000000 counter return",
+            "        # Do not hijack already-established flows when dualwan enables or changes weights",
+            "        ct state != new return",
+        ]
+        lines += build_dispatch_lines(
+            "        ", eff_direct_w5g, policy, sticky_sens,
+            MARK_PROBE_WAN, MARK_PROBE_WWAN, False, sens_tcp, sens_cidrs
+        )
+        lines.append("    }")
+
+    # 3. OpenBox / sing-box cooperative proxy outbound balancing (route hook output mangle+10)
+    if eff_proxy_w5g is not None or dns_steer_wwan:
+        lines += [
+            "    chain proxy_output {",
+            "        type route hook output priority mangle + 10; policy accept;",
+            "        meta nfproto != ipv4 return",
+            "        ct direction reply return",
+        ]
+        if dns_steer_wwan:
+            # Steer router DNS queries (and DNAT'd wwan DHCP DNS) cleanly out table 111 (wlan1)
+            if wwan_dns_ip:
+                lines.append(
+                    f"        meta l4proto {{ udp, tcp }} th dport 53 ip daddr {wwan_dns_ip} "
+                    "meta mark set meta mark | 0x22000000 counter return"
+                )
+            lines.append(
+                "        meta mark & 0x30000000 == 0 meta l4proto { udp, tcp } th dport 53 "
+                "ip daddr != { 127.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12 } "
+                "meta mark set meta mark | 0x22000000 counter return"
+            )
+        if eff_proxy_w5g is not None:
+            lines += [
+                "        # Strictly match sing-box outbound sockets (SO_MARK = 0x02000024); never touch 0x2023 or probes",
+                "        meta mark != 0x02000024 return",
+                "        # Never steer sing-box DNS/DoH/DoT resolvers onto campus Wi-Fi (which may block 223.5.5.5:443)",
+                "        meta l4proto { tcp, udp } th dport { 53, 853 } return",
+                "        ip daddr { 223.5.5.5, 223.6.6.6, 119.29.29.29, 114.114.114.114, 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4 } return",
+                "        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } return",
+                "        ct mark & 0x30000000 == 0x10000000 meta mark set meta mark | 0x10000000 counter return",
+                "        ct mark & 0x30000000 == 0x20000000 meta mark set meta mark | 0x20000000 counter return",
+                "        ct state != new return",
+            ]
+            lines += build_dispatch_lines(
+                "        ", eff_proxy_w5g, policy, sticky_sens,
+                MARK_WAN_BIT, MARK_WWAN_BIT, True, sens_tcp, sens_cidrs
+            )
+        lines.append("    }")
+
+    # 4. IPv6 policy chain (active only when user disables IPv6 cellular keep OR during 5G failover)
+    if reject_lan_ipv6:
+        lines += [
+            "    chain ipv6_policy {",
+            "        type filter hook forward priority filter - 5; policy accept;",
+            f"        iifname {{ \"br-lan\", \"usb0\" }} oifname {{ \"{wan_dev}\", \"{wwan_dev}\" }} meta nfproto ipv6 counter reject with icmpv6 admin-prohibited",
+            "    }",
+        ]
+
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def apply_nft_ruleset(ruleset: str):
+    res = run_cmd(["nft", "-f", "-"], input_text=ruleset, timeout=10)
+    if res.returncode != 0:
+        raise RuntimeError(f"nft apply failed: {res.stderr.strip()}")
+
+
+DNS_CACHE = {}
+DNS_CACHE_LOCK = threading.Lock()
+
+
+def resolve_ipv4_cached(host: str, port: int):
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            ip = infos[0][4][0]
+            with DNS_CACHE_LOCK:
+                DNS_CACHE[host] = ip
+            return (ip, port)
+    except OSError:
+        pass
+    with DNS_CACHE_LOCK:
+        cached = DNS_CACHE.get(host)
+    return (cached, port) if cached else None
+
+
+def probe_http_with_mark(url: str, mark: int, dev: str = "", timeout: float = 3.0) -> dict:
+    """Perform an isolated HTTP/HTTPS probe tagged with SO_MARK so OpenBox never hijacks it."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+
+    t0 = time.perf_counter()
+    sock = None
+    try:
+        addr = resolve_ipv4_cached(host, port)
+        if not addr:
+            return {"ok": False, "state": "offline", "error": "dns_failed"}
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        if mark:
+            sock.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
+        if dev:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode() + b"\0")
+            except OSError:
+                pass
+        sock.connect(addr)
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"User-Agent: dualwan-probe/1.0\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        raw = b""
+        while b"\r\n\r\n" not in raw and len(raw) < 8192:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1", errors="replace")
+        head_lines = head.splitlines()
+        if not head_lines:
+            return {"ok": False, "state": "offline", "error": "empty_reply"}
+        m = re.match(r"^HTTP/\d\.\d\s+(\d{3})", head_lines[0])
+        code = int(m.group(1)) if m else 0
+        location = ""
+        for hl in head_lines[1:]:
+            if hl.lower().startswith("location:"):
+                location = hl.split(":", 1)[1].strip()
+                break
+        return {"ok": True, "code": code, "rtt_ms": rtt_ms, "location": location}
+    except Exception as e:
+        return {"ok": False, "state": "offline", "error": str(e)}
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_uplink(info: dict, mark: int, cfg: dict, check_portal: bool) -> dict:
+    if not info.get("up") or not info.get("dev") or not info.get("ip"):
+        return {"status": "offline", "rtt_ms": None, "portal_url": "", "portal_ip": "", "detail": "interface_down"}
+
+    dev = info["dev"]
+    r = probe_http_with_mark(cfg["probe_url"], mark, dev=dev, timeout=3.0)
+    if r.get("ok"):
+        code = r["code"]
+        if code == 204:
+            return {"status": "online", "rtt_ms": r["rtt_ms"], "portal_url": "", "portal_ip": "", "detail": "http_204"}
+        if check_portal and code in (200, 301, 302, 303, 307, 308):
+            loc = r.get("location", "")
+            pip = ""
+            if loc:
+                phost = urllib.parse.urlsplit(loc).hostname or ""
+                try:
+                    ipaddress.IPv4Address(phost)
+                    pip = phost
+                except ValueError:
+                    if phost:
+                        # Use wwan's own DHCP DNS first so hotel/campus-internal portal hostnames resolve!
+                        pip = resolve_for_link(phost, info, mark)
+            return {"status": "portal", "rtt_ms": r["rtt_ms"], "portal_url": loc, "portal_ip": pip, "detail": f"http_{code}_portal"}
+        if code in (200, 301, 302):
+            # Portal detect disabled: verify HTTPS fallback to confirm real internet
+            pass
+
+    # Fallback HTTPS check (cannot be spoofed cleanly by captive portal TLS!)
+    fb = probe_http_with_mark(cfg["probe_fallback_url"], mark, dev=dev, timeout=3.5)
+    if fb.get("ok") and fb.get("code") in (200, 204, 301, 302):
+        return {"status": "online", "rtt_ms": fb["rtt_ms"], "portal_url": "", "portal_ip": "", "detail": f"https_{fb['code']}"}
+
+    return {"status": "offline", "rtt_ms": None, "portal_url": "", "portal_ip": "", "detail": r.get("error", "probe_failed")}
+
+
+def compute_effective_weights(cfg: dict, wan_health: str, wwan_health: str,
+                              wan_rtt, wwan_rtt, wwan_rx_mbps: float,
+                              auto_w5g: int, wifi_congested: bool):
+    """Return (eff_direct_w5g, eff_proxy_w5g, display_w5g, display_wwifi, reason)."""
+    mode = cfg["mode"]
+    if mode == "off":
+        return (None, None, 100, 0, "disabled")
+
+    wan_ok = wan_health == "online"
+    wwan_ok = wwan_health == "online"
+
+    if cfg.get("auto_failover", True):
+        if not wan_ok and not wwan_ok:
+            return (100, 100, 100, 0, "both_offline_fallback_wan")
+        if wan_ok and not wwan_ok:
+            r = "wwan_portal_failover" if wwan_health == "portal" else "wwan_offline_failover"
+            return (100, 100, 100, 0, r)
+        if wwan_ok and not wan_ok:
+            return (0, 0, 0, 100, "wan_offline_failover")
+
+    # Both links online (or failover disabled)
+    if mode == "wan_first":
+        return (100, 100, 100, 0, "wan_first")
+    if mode == "wwan_first":
+        return (0, 0, 0, 100, "wwan_first")
+
+    base_w5g = auto_w5g if cfg.get("auto_weight", False) else cfg["weight_wan"]
+    base_w5g = parse_int(base_w5g, 65, 0, 100)
+    reason = "auto_weight" if cfg.get("auto_weight", False) else "manual_weight"
+
+    if cfg.get("wifi_saver", False):
+        if wifi_congested:
+            # Overflow burst into 5G up to user's configured weight (at least 50%)
+            eff_w = max(base_w5g, 50)
+            reason = "wifi_saver_overflow"
+        else:
+            # Prefer campus Wi-Fi heavily (90% Wi-Fi / 10% 5G keepalive)
+            eff_w = 10
+            reason = "wifi_saver_prefer_wifi"
+    else:
+        eff_w = base_w5g
+
+    primary_w = 100 if cfg.get("primary_iface", "wan") == "wan" else 0
+    if mode == "all":
+        return (eff_w, eff_w, eff_w, 100 - eff_w, reason)
+    if mode == "direct_only":
+        return (eff_w, primary_w, eff_w, 100 - eff_w, reason)
+    if mode == "proxy_only":
+        return (primary_w, eff_w, eff_w, 100 - eff_w, reason)
+    return (None, None, 100, 0, "disabled")
+
+
+def cleanup_all(update_state=True):
+    remove_nft_table()
+    for pref in (PREF_PORTAL, PREF_WWAN_SUBNET, PREF_WAN_MARK, PREF_WWAN_MARK):
+        ip_rule_del_pref(pref)
+    run_cmd(["ip", "-4", "route", "flush", "table", str(TABLE_WAN)])
+    run_cmd(["ip", "-4", "route", "flush", "table", str(TABLE_WWAN)])
+    if update_state:
+        cfg = load_uci_config()
+        wan = get_iface_info(cfg["wan_iface"])
+        wwan = get_iface_info(cfg["wwan_iface"])
+        atomic_write_json(STATE_FILE, {
+            "ts": int(time.time()),
+            "enabled": False,
+            "mode": "off",
+            "effective_reason": "disabled",
+            "eff_w5g": 100,
+            "eff_wwifi": 0,
+            "wan": {**wan, "health": "online" if wan.get("up") else "offline", "rtt_ms": None, "rx_mbps": 0.0, "tx_mbps": 0.0},
+            "wwan": {**wwan, "health": "online" if wwan.get("up") else "offline", "rtt_ms": None, "rx_mbps": 0.0, "tx_mbps": 0.0, "portal_url": ""},
+            "total_rx_mbps": 0.0,
+            "total_tx_mbps": 0.0,
+            "system": read_system_metrics(),
+        })
+
+
+class DualWanDaemon:
+    def __init__(self):
+        self.running = True
+        self.reload_requested = False
+        self.cfg = load_uci_config()
+        self.health = {
+            "wan": {"status": "unknown", "fail": 0, "ok": 0, "rtt_ms": None, "detail": ""},
+            "wwan": {"status": "unknown", "fail": 0, "ok": 0, "rtt_ms": None, "detail": "", "portal_url": "", "portal_ip": ""},
+        }
+        self.last_applied_sig = None
+        self.last_bytes = {"wan": None, "wwan": None}
+        self.last_ts = time.monotonic()
+        self.rates = {"wan": (0.0, 0.0), "wwan": (0.0, 0.0)}
+        self.wwan_rtt_ewma = None
+        self.wifi_congested = False
+        self.wifi_calm_since = None
+        self.auto_w5g = self.cfg["weight_wan"]
+        self.last_auto_adj = 0.0
+
+    def handle_signal(self, signum, _frame):
+        if signum == signal.SIGHUP:
+            self.reload_requested = True
+        else:
+            self.running = False
+
+    def update_health_entry(self, key: str, raw: dict):
+        h = self.health[key]
+        st = raw["status"]
+        h["detail"] = raw.get("detail", "")
+        if key == "wwan":
+            h["portal_url"] = raw.get("portal_url", "")
+            h["portal_ip"] = raw.get("portal_ip", "")
+        if st == "online":
+            h["rtt_ms"] = raw.get("rtt_ms")
+            h["fail"] = 0
+            h["ok"] += 1
+            if h["status"] in ("unknown", "online") or h["ok"] >= self.cfg["recover_threshold"]:
+                h["status"] = "online"
+        elif st == "portal":
+            h["rtt_ms"] = raw.get("rtt_ms")
+            h["ok"] = 0
+            h["fail"] += 1
+            # Portal detection takes effect immediately on first confirmed redirect
+            h["status"] = "portal"
+        else:
+            h["rtt_ms"] = None
+            h["ok"] = 0
+            h["fail"] += 1
+            if h["status"] == "unknown" or h["fail"] >= self.cfg["fail_threshold"]:
+                h["status"] = "offline"
+
+    def effective_wwan_baseline(self, cur_ssid: str) -> float:
+        saved_ssid = self.cfg.get("wwan_baseline_ssid", "")
+        if saved_ssid and cur_ssid and saved_ssid != cur_ssid:
+            return 0.0
+        return self.cfg.get("wwan_baseline_mbps", 0.0)
+
+    def update_auto_weight(self, cur_ssid: str):
+        w_base = self.cfg.get("wan_baseline_mbps", 0.0)
+        ww_base = self.effective_wwan_baseline(cur_ssid)
+        now = time.monotonic()
+        if now - self.last_auto_adj < 15.0:
+            return
+        if w_base > 1.0 and ww_base > 1.0:
+            target = int(round(w_base / (w_base + ww_base) * 100.0))
+        else:
+            # RTT-based fallback when no speedtest baseline exists yet (or SSID changed to a new hotel/home Wi-Fi)
+            r1 = self.health["wan"]["rtt_ms"] or 60.0
+            r2 = self.health["wwan"]["rtt_ms"] or 60.0
+            inv1, inv2 = 1.0 / max(10.0, r1), 1.0 / max(10.0, r2)
+            target = int(round(inv1 / (inv1 + inv2) * 100.0))
+        target = max(20, min(80, target))
+        # Smooth step
+        diff = target - self.auto_w5g
+        if abs(diff) > 10:
+            self.auto_w5g += 10 if diff > 0 else -10
+        else:
+            self.auto_w5g = target
+        self.last_auto_adj = now
+
+    def update_wifi_congestion(self, wwan_rx_mbps: float, cur_ssid: str):
+        rtt = self.health["wwan"]["rtt_ms"]
+        if rtt is not None:
+            if self.wwan_rtt_ewma is None:
+                self.wwan_rtt_ewma = rtt
+            elif not self.wifi_congested:
+                self.wwan_rtt_ewma = 0.85 * self.wwan_rtt_ewma + 0.15 * rtt
+        base_mbps = self.effective_wwan_baseline(cur_ssid)
+        high_bw = (base_mbps > 5.0 and wwan_rx_mbps >= base_mbps * 0.80)
+        high_rtt = (rtt is not None and (rtt > 150.0 or (self.wwan_rtt_ewma is not None and rtt > self.wwan_rtt_ewma + 80.0)))
+        if high_bw or high_rtt:
+            self.wifi_congested = True
+            self.wifi_calm_since = None
+        else:
+            if self.wifi_congested:
+                if self.wifi_calm_since is None:
+                    self.wifi_calm_since = time.monotonic()
+                elif time.monotonic() - self.wifi_calm_since >= 20.0:
+                    self.wifi_congested = False
+                    self.wifi_calm_since = None
+
+    def loop(self):
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        PID_FILE.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+        signal.signal(signal.SIGHUP, self.handle_signal)
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        signal.signal(signal.SIGINT, self.handle_signal)
+
+        last_probe = 0.0
+        while self.running:
+            if self.reload_requested:
+                self.reload_requested = False
+                self.cfg = load_uci_config()
+                self.auto_w5g = self.cfg["weight_wan"]
+                self.last_applied_sig = None
+                last_probe = 0.0
+
+            wan_info = get_iface_info(self.cfg["wan_iface"])
+            wwan_info = get_iface_info(self.cfg["wwan_iface"])
+
+            # 1s byte-rate sampling
+            now = time.monotonic()
+            dt = max(0.2, now - self.last_ts)
+            self.last_ts = now
+            for k, info in (("wan", wan_info), ("wwan", wwan_info)):
+                cur = read_net_bytes(info.get("dev", ""))
+                prev = self.last_bytes[k]
+                if prev is not None and cur[0] >= prev[0] and cur[1] >= prev[1]:
+                    rx_mbps = round((cur[0] - prev[0]) * 8.0 / dt / 1e6, 2)
+                    tx_mbps = round((cur[1] - prev[1]) * 8.0 / dt / 1e6, 2)
+                    self.rates[k] = (rx_mbps, tx_mbps)
+                self.last_bytes[k] = cur
+
+            # If mode == off, ensure clean rollback state and sleep lightly
+            if self.cfg["mode"] == "off":
+                if self.last_applied_sig != "OFF":
+                    cleanup_all(update_state=False)
+                    self.last_applied_sig = "OFF"
+                atomic_write_json(STATE_FILE, {
+                    "ts": int(time.time()),
+                    "enabled": False,
+                    "mode": "off",
+                    "policy": self.cfg["policy"],
+                    "effective_reason": "disabled",
+                    "eff_w5g": 100,
+                    "eff_wwifi": 0,
+                    "wan": {**wan_info, "health": "online" if wan_info.get("up") else "offline", "rtt_ms": None, "rx_mbps": self.rates["wan"][0], "tx_mbps": self.rates["wan"][1]},
+                    "wwan": {**wwan_info, "health": "online" if wwan_info.get("up") else "offline", "rtt_ms": None, "rx_mbps": self.rates["wwan"][0], "tx_mbps": self.rates["wwan"][1], "portal_url": ""},
+                    "total_rx_mbps": round(self.rates["wan"][0] + self.rates["wwan"][0], 2),
+                    "total_tx_mbps": round(self.rates["wan"][1] + self.rates["wwan"][1], 2),
+                    "system": read_system_metrics(),
+                })
+                time.sleep(1.0)
+                continue
+
+            # Ensure route tables exist BEFORE probing via SO_MARK
+            portal_ips = [self.health["wwan"]["portal_ip"]] if self.health["wwan"].get("portal_ip") else []
+            if self.last_applied_sig is None or self.last_applied_sig == "OFF":
+                sync_route_tables(wan_info, wwan_info, portal_ips, enabled=True)
+
+            # Periodic concurrent health + portal probes
+            if now - last_probe >= self.cfg["probe_interval"]:
+                last_probe = now
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    f_wan = ex.submit(probe_uplink, wan_info, MARK_PROBE_WAN, self.cfg, False)
+                    f_wwan = ex.submit(probe_uplink, wwan_info, MARK_PROBE_WWAN, self.cfg, self.cfg["portal_detect"])
+                    self.update_health_entry("wan", f_wan.result())
+                    self.update_health_entry("wwan", f_wwan.result())
+                if self.cfg.get("auto_weight", False):
+                    self.update_auto_weight(wwan_info.get("ssid", ""))
+
+            self.update_wifi_congestion(self.rates["wwan"][0], wwan_info.get("ssid", ""))
+
+            eff_d, eff_p, disp_w5g, disp_ww, reason = compute_effective_weights(
+                self.cfg,
+                self.health["wan"]["status"],
+                self.health["wwan"]["status"],
+                self.health["wan"]["rtt_ms"],
+                self.health["wwan"]["rtt_ms"],
+                self.rates["wwan"][0],
+                self.auto_w5g,
+                self.wifi_congested,
+            )
+
+            wan_offline = self.health["wan"]["status"] != "online"
+            wwan_online = self.health["wwan"]["status"] == "online"
+            dns_failover_wwan = bool(wan_offline and wwan_online)
+            # Also steer DNS to Wi-Fi ISP DNS whenever Wi-Fi is the dominant direct exit (wwan_first or wifi_saver idle)
+            dns_steer_wwan = bool(wwan_online and (dns_failover_wwan or (eff_d is not None and eff_d <= 20)))
+            reject_lan_ipv6 = bool((not self.cfg.get("ipv6_keep_cellular", True)) or dns_failover_wwan)
+            portal_ips = [self.health["wwan"]["portal_ip"]] if self.health["wwan"].get("portal_ip") else []
+
+            sig = (
+                self.cfg["mode"], self.cfg["policy"], self.cfg["sticky_sensitive"],
+                self.cfg["sensitive_ports_tcp"], self.cfg["sensitive_cidrs"],
+                wan_info.get("dev"), wan_info.get("up"), wan_info.get("gateway"),
+                wwan_info.get("dev"), wwan_info.get("up"), wwan_info.get("gateway"), wwan_info.get("subnet"),
+                tuple(wwan_info.get("dns") or []),
+                eff_d, eff_p, dns_steer_wwan, reject_lan_ipv6, tuple(portal_ips),
+            )
+            # Also verify table inet dualwan still exists (resilient against manual nft flushes)
+            nft_missing = (run_cmd(["nft", "list", "table", "inet", TABLE_NAME]).returncode != 0)
+            if sig != self.last_applied_sig or nft_missing:
+                sync_route_tables(wan_info, wwan_info, portal_ips, enabled=True)
+                ruleset = render_nft_ruleset(
+                    self.cfg, wan_info, wwan_info,
+                    eff_d, eff_p, dns_steer_wwan, reject_lan_ipv6, portal_ips
+                )
+                apply_nft_ruleset(ruleset)
+                self.last_applied_sig = sig
+
+            atomic_write_json(STATE_FILE, {
+                "ts": int(time.time()),
+                "enabled": True,
+                "mode": self.cfg["mode"],
+                "policy": self.cfg["policy"],
+                "effective_reason": reason,
+                "eff_w5g": disp_w5g,
+                "eff_wwifi": disp_ww,
+                "eff_direct_w5g": eff_d,
+                "eff_proxy_w5g": eff_p,
+                "wifi_congested": self.wifi_congested,
+                "dns_failover_wwan": dns_failover_wwan,
+                "ipv6_suppressed": reject_lan_ipv6,
+                "wan": {
+                    **wan_info,
+                    "health": self.health["wan"]["status"],
+                    "rtt_ms": self.health["wan"]["rtt_ms"],
+                    "detail": self.health["wan"]["detail"],
+                    "rx_mbps": self.rates["wan"][0],
+                    "tx_mbps": self.rates["wan"][1],
+                },
+                "wwan": {
+                    **wwan_info,
+                    "health": self.health["wwan"]["status"],
+                    "rtt_ms": self.health["wwan"]["rtt_ms"],
+                    "detail": self.health["wwan"]["detail"],
+                    "portal_url": self.health["wwan"]["portal_url"],
+                    "rx_mbps": self.rates["wwan"][0],
+                    "tx_mbps": self.rates["wwan"][1],
+                },
+                "total_rx_mbps": round(self.rates["wan"][0] + self.rates["wwan"][0], 2),
+                "total_tx_mbps": round(self.rates["wan"][1] + self.rates["wwan"][1], 2),
+                "system": read_system_metrics(),
+            })
+            time.sleep(1.0)
+
+        cleanup_all(update_state=True)
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+
+
+def udp_dns_resolve_a(server_ip: str, domain: str, mark: int, dev: str, timeout: float = 2.5) -> str:
+    """Resolve an IPv4 A record via a specific DNS server bound to a specific uplink (prevents cross-ISP CDN mismatch)."""
+    q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    for part in domain.strip(".").split("."):
+        q += bytes([len(part)]) + part.encode("ascii")
+    q += b"\x00\x00\x01\x00\x01"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        if mark:
+            s.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
+        if dev:
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode() + b"\0")
+            except OSError:
+                pass
+        s.sendto(q, (server_ip, 53))
+        data, _ = s.recvfrom(1024)
+        idx = len(q)
+        while idx + 12 <= len(data):
+            if data[idx] & 0xC0 == 0xC0:
+                idx += 2
+            else:
+                while idx < len(data) and data[idx] != 0:
+                    idx += 1 + data[idx]
+                idx += 1
+            if idx + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[idx:idx + 10])
+            idx += 10
+            if rtype == 1 and rdlen == 4 and idx + 4 <= len(data):
+                return ".".join(str(b) for b in data[idx:idx + 4])
+            idx += rdlen
+    except OSError:
+        return ""
+    finally:
+        s.close()
+    return ""
+
+
+def resolve_for_link(domain: str, info: dict, mark: int) -> str:
+    """Query the link's own ISP DNS first (e.g. campus Telecom DNS vs Mobile DNS), falling back to system DNS."""
+    dev = info.get("dev", "")
+    candidates = list(info.get("dns") or []) + ["223.5.5.5", "119.29.29.29"]
+    seen = set()
+    for srv in candidates:
+        if not srv or ":" in srv or srv in seen:
+            continue
+        seen.add(srv)
+        ip = udp_dns_resolve_a(srv, domain, mark, dev, timeout=2.0)
+        if ip:
+            return ip
+    addr = resolve_ipv4_cached(domain, 443)
+    return addr[0] if addr else ""
+
+
+def download_stream_marked(url: str, mark: int, info: dict, ip_override: str = "",
+                           duration: float = 4.5, max_bytes: int = 25_000_000, max_redirects: int = 3) -> int:
+    dev = info.get("dev", "") if isinstance(info, dict) else str(info or "")
+    cur_url = url
+    cur_ip = ip_override
+    for _hop in range(max_redirects + 1):
+        parsed = urllib.parse.urlsplit(cur_url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not host:
+            return 0
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        sock = None
+        total = 0
+        try:
+            if cur_ip:
+                addr = (cur_ip, port)
+            elif isinstance(info, dict):
+                resolved = resolve_for_link(host, info, mark)
+                if not resolved:
+                    return 0
+                addr = (resolved, port)
+            else:
+                infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+                if not infos:
+                    return 0
+                addr = infos[0][4]
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(4.0)
+            if mark:
+                sock.setsockopt(socket.SOL_SOCKET, SO_MARK, mark)
+            if dev:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode() + b"\0")
+                except OSError:
+                    pass
+            sock.connect(addr)
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Range: bytes=0-{max_bytes - 1}\r\n"
+                f"User-Agent: dualwan-speed/1.0\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                c = sock.recv(4096)
+                if not c:
+                    return 0
+                buf += c
+            if b"\r\n\r\n" not in buf:
+                return 0
+            head, body = buf.split(b"\r\n\r\n", 1)
+            head_lines = head.decode("latin1", errors="replace").splitlines()
+            m = re.match(r"^HTTP/\d\.\d\s+(\d{3})", head_lines[0] if head_lines else "")
+            code = int(m.group(1)) if m else 0
+            if code in (301, 302, 303, 307, 308):
+                loc = ""
+                for hl in head_lines[1:]:
+                    if hl.lower().startswith("location:"):
+                        loc = hl.split(":", 1)[1].strip()
+                        break
+                if not loc:
+                    return 0
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                cur_ip = ""  # re-resolve redirected CDN host via this link's own ISP DNS
+                continue
+            if code not in (200, 206):
+                return 0
+            t0 = time.perf_counter()
+            total = len(body)
+            while time.perf_counter() - t0 < duration and total < max_bytes:
+                c = sock.recv(65536)
+                if not c:
+                    break
+                total += len(c)
+            return total
+        except Exception:
+            return total
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return 0
+
+
+def measure_link_mbps(url: str, fallback_url: str, mark: int, info: dict, threads: int = 6, duration: float = 4.5) -> tuple:
+    dev = info.get("dev", "")
+    if not dev:
+        return (0.0, "")
+    for candidate in (url, fallback_url):
+        if not candidate:
+            continue
+        host = urllib.parse.urlsplit(candidate).hostname or ""
+        ip_ov = resolve_for_link(host, info, mark) if host else ""
+        t0 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as ex:
+            futs = [ex.submit(download_stream_marked, candidate, mark, info, ip_ov, duration, 30_000_000) for _ in range(threads)]
+            total_bytes = sum(f.result() for f in futs)
+        dt = max(0.5, time.perf_counter() - t0)
+        mbps = round(total_bytes * 8.0 / dt / 1e6, 2)
+        if mbps >= 0.5:
+            return (mbps, ip_ov)
+    return (0.0, "")
+
+
+def run_speedtest_worker(kind: str, lock_fd: int):
+    try:
+        cfg = load_uci_config()
+        wan = get_iface_info(cfg["wan_iface"])
+        wwan = get_iface_info(cfg["wwan_iface"])
+        # Ensure route tables 110/111 exist temporarily even if mode == off
+        temp_tables = (cfg["mode"] == "off")
+        if temp_tables:
+            sync_route_tables(wan, wwan, [], enabled=True)
+
+        url = cfg["speedtest_url"]
+        fb_url = cfg.get("speedtest_fallback_url") or DEFAULT_CFG["speedtest_fallback_url"]
+        host = urllib.parse.urlsplit(url).hostname or ""
+        res = {"ok": True, "pending": False, "kind": kind, "ts": int(time.time()), "url": url}
+
+        if kind == "single":
+            wan_mbps, wan_ip = measure_link_mbps(url, fb_url, MARK_PROBE_WAN, wan, threads=6, duration=4.5) if wan.get("up") else (0.0, "")
+            wwan_mbps, wwan_ip = measure_link_mbps(url, fb_url, MARK_PROBE_WWAN, wwan, threads=6, duration=4.5) if wwan.get("up") else (0.0, "")
+            res["wan_mbps"] = wan_mbps
+            res["wwan_mbps"] = wwan_mbps
+            res["sum_mbps"] = round(wan_mbps + wwan_mbps, 2)
+            res["resolved_ips"] = {"wan": wan_ip, "wwan": wwan_ip}
+            # Never overwrite valid positive baselines with 0.0 on transient CDN glitch
+            updates = {}
+            if wan_mbps >= 1.0:
+                updates["wan_baseline_mbps"] = wan_mbps
+            if wwan_mbps >= 1.0:
+                updates["wwan_baseline_mbps"] = wwan_mbps
+                updates["wwan_baseline_ssid"] = wwan.get("ssid", "")
+            if updates:
+                try:
+                    save_uci_config(updates)
+                except Exception:
+                    pass
+        elif kind == "aggregate":
+            # Simultaneous multi-stream test using each link's own ISP-resolved CDN IP (follows 302 redirects)
+            wan_ip = resolve_for_link(host, wan, MARK_PROBE_WAN) if (host and wan.get("up")) else ""
+            wwan_ip = resolve_for_link(host, wwan, MARK_PROBE_WWAN) if (host and wwan.get("up")) else ""
+            n_wan = 6 if wan.get("up") else 0
+            n_wwan = 6 if wwan.get("up") else 0
+            dur = 4.5
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, n_wan + n_wwan)) as ex:
+                f_wan = [ex.submit(download_stream_marked, url, MARK_PROBE_WAN, wan, wan_ip, dur, 30_000_000) for _ in range(n_wan)]
+                f_wwan = [ex.submit(download_stream_marked, url, MARK_PROBE_WWAN, wwan, wwan_ip, dur, 30_000_000) for _ in range(n_wwan)]
+                b_wan = sum(f.result() for f in f_wan)
+                b_wwan = sum(f.result() for f in f_wwan)
+            dt = max(0.5, time.perf_counter() - t0)
+            res["wan_mbps"] = round(b_wan * 8.0 / dt / 1e6, 2)
+            res["wwan_mbps"] = round(b_wwan * 8.0 / dt / 1e6, 2)
+            res["total_mbps"] = round((b_wan + b_wwan) * 8.0 / dt / 1e6, 2)
+            res["streams"] = {"wan": n_wan, "wwan": n_wwan}
+            res["resolved_ips"] = {"wan": wan_ip, "wwan": wwan_ip}
+        else:
+            res = {"ok": False, "pending": False, "error": "invalid_speedtest_kind"}
+
+        if temp_tables:
+            cleanup_all(update_state=False)
+        atomic_write_json(SPEED_JOB_FILE, res)
+    except Exception as e:
+        atomic_write_json(SPEED_JOB_FILE, {"ok": False, "pending": False, "kind": kind, "error": str(e), "ts": int(time.time())})
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def start_speedtest(kind: str) -> dict:
+    if kind not in ("single", "aggregate"):
+        return {"ok": False, "error": "invalid_speedtest_kind"}
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    lock = SPEED_LOCK_FILE.open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return {"ok": False, "error": "speedtest_busy"}
+    try:
+        atomic_write_json(SPEED_JOB_FILE, {"ok": True, "pending": True, "kind": kind, "ts": int(time.time())})
+        subprocess.Popen(
+            [sys.executable, __file__, "_speed_worker", kind, str(lock.fileno())],
+            pass_fds=(lock.fileno(),),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        atomic_write_json(SPEED_JOB_FILE, {"ok": False, "pending": False, "kind": kind, "error": str(e)})
+        lock.close()
+        return {"ok": False, "error": "speedtest_start_failed"}
+    lock.close()
+    return {"ok": True, "pending": True, "kind": kind}
+
+
+def get_speedtest_status() -> dict:
+    if not SPEED_JOB_FILE.exists():
+        return {"ok": True, "pending": False, "empty": True}
+    try:
+        job = json.loads(SPEED_JOB_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"ok": True, "pending": False, "empty": True}
+    if job.get("pending"):
+        with SPEED_LOCK_FILE.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                job = {"ok": False, "pending": False, "error": "speedtest_interrupted"}
+                atomic_write_json(SPEED_JOB_FILE, job)
+            except BlockingIOError:
+                pass
+    return job
+
+
+def notify_daemon_reload():
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            os.kill(pid, signal.SIGHUP)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def cmd_status() -> dict:
+    cfg = load_uci_config()
+    state = {}
+    if STATE_FILE.exists():
+        try:
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+    if not state or (time.time() - state.get("ts", 0) > 10):
+        wan = get_iface_info(cfg["wan_iface"])
+        wwan = get_iface_info(cfg["wwan_iface"])
+        state = {
+            "ts": int(time.time()),
+            "enabled": cfg["mode"] != "off",
+            "mode": cfg["mode"],
+            "policy": cfg["policy"],
+            "effective_reason": "daemon_starting" if cfg["mode"] != "off" else "disabled",
+            "eff_w5g": cfg["weight_wan"] if cfg["mode"] != "off" else 100,
+            "eff_wwifi": (100 - cfg["weight_wan"]) if cfg["mode"] != "off" else 0,
+            "wan": {**wan, "health": "online" if wan.get("up") else "offline", "rtt_ms": None, "rx_mbps": 0.0, "tx_mbps": 0.0},
+            "wwan": {**wwan, "health": "online" if wwan.get("up") else "offline", "rtt_ms": None, "rx_mbps": 0.0, "tx_mbps": 0.0, "portal_url": ""},
+            "total_rx_mbps": 0.0,
+            "total_tx_mbps": 0.0,
+            "system": read_system_metrics(),
+        }
+    return {"ok": True, "config": cfg, "state": state, "speedtest": get_speedtest_status()}
+
+
+def cmd_apply(raw_stdin: str) -> dict:
+    try:
+        req = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "invalid_json"}
+    if not isinstance(req, dict):
+        return {"ok": False, "error": "invalid_request"}
+    req.pop("ubus_rpc_session", None)
+
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    with APPLY_LOCK_FILE.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = save_uci_config(req)
+        if cfg["mode"] == "off":
+            cleanup_all(update_state=True)
+            notify_daemon_reload()
+        else:
+            # Ensure service is running & reload immediately
+            if not notify_daemon_reload():
+                run_cmd(["/etc/init.d/dualwan", "start"], timeout=10)
+                time.sleep(0.8)
+                notify_daemon_reload()
+            else:
+                time.sleep(0.5)
+    return cmd_status()
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(json.dumps({"ok": False, "error": "missing_action"}))
+        sys.exit(1)
+    action = sys.argv[1]
+    try:
+        if action == "daemon":
+            DualWanDaemon().loop()
+        elif action == "status":
+            print(json.dumps(cmd_status(), ensure_ascii=False))
+        elif action == "apply":
+            print(json.dumps(cmd_apply(sys.stdin.read()), ensure_ascii=False))
+        elif action == "reload":
+            if not notify_daemon_reload():
+                cfg = load_uci_config()
+                if cfg["mode"] != "off":
+                    run_cmd(["/etc/init.d/dualwan", "start"], timeout=10)
+            print(json.dumps({"ok": True}))
+        elif action == "stop":
+            cleanup_all(update_state=True)
+            print(json.dumps({"ok": True}))
+        elif action == "speedtest_start":
+            raw = sys.stdin.read() if not sys.stdin.isatty() else "{}"
+            req = json.loads(raw or "{}")
+            kind = req.get("kind") or (sys.argv[2] if len(sys.argv) > 2 else "single")
+            print(json.dumps(start_speedtest(kind), ensure_ascii=False))
+        elif action == "speedtest_status":
+            print(json.dumps(get_speedtest_status(), ensure_ascii=False))
+        elif action == "_speed_worker":
+            run_speedtest_worker(sys.argv[2], int(sys.argv[3]))
+        else:
+            print(json.dumps({"ok": False, "error": "unknown_action"}))
+            sys.exit(1)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

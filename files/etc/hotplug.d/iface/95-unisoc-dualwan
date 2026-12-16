@@ -1,0 +1,8 @@
+#!/bin/sh
+[ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "wwan" ] || exit 0
+case "$ACTION" in
+	ifup|ifdown|ifupdate)
+		/usr/bin/python3 /usr/libexec/unisoc-modem/dualwan reload >/dev/null 2>&1 &
+		;;
+esac
+exit 0

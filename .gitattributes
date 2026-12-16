@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+files/usr/libexec/unisoc-modem/dualwan text eol=lf
+files/usr/libexec/rpcd/unisoc-dualwan text eol=lf
+files/etc/init.d/dualwan text eol=lf
+files/etc/hotplug.d/iface/95-unisoc-dualwan text eol=lf
+files/etc/config/dualwan text eol=lf
